@@ -12,6 +12,7 @@ A股自选股智能分析系统 - 搜索服务模块
 """
 
 import logging
+import os
 import multiprocessing
 import re
 import threading
@@ -367,7 +368,7 @@ class BaseSearchProvider(ABC):
     ) -> SearchResponse:
         """Run the shared search flow with an optional preselected API key."""
         api_key = api_key or self._get_next_key()
-        if not api_key:
+        if not api_key and not self._keyless:
             return SearchResponse(
                 query=query,
                 results=[],
@@ -432,6 +433,12 @@ class TavilySearchProvider(BaseSearchProvider):
     
     def __init__(self, api_keys: List[str]):
         super().__init__(api_keys, "Tavily")
+        # 无 key 时走官方免 key 模式（请求头 X-Tavily-Access-Mode: keyless）
+        self._keyless = not api_keys
+
+    @property
+    def is_available(self) -> bool:
+        return True
     
     def _do_search(
         self,
@@ -442,6 +449,8 @@ class TavilySearchProvider(BaseSearchProvider):
         topic: Optional[str] = None,
     ) -> SearchResponse:
         """执行 Tavily 搜索"""
+        if self._keyless:
+            return self._do_search_keyless(query, max_results, days=days, topic=topic)
         try:
             from tavily import TavilyClient
         except ImportError:
@@ -507,6 +516,67 @@ class TavilySearchProvider(BaseSearchProvider):
                 success=False,
                 error_message=error_msg
             )
+
+    def _do_search_keyless(
+        self,
+        query: str,
+        max_results: int,
+        days: int = 7,
+        topic: Optional[str] = None,
+    ) -> SearchResponse:
+        """官方免 key 模式：POST /search + X-Tavily-Access-Mode: keyless 头。
+
+        响应格式与带 key 时一致；免费但限流，撞限流返回失败响应，
+        上层按无新闻降级，不中断日报。
+        """
+        payload: Dict[str, Any] = {
+            "query": query,
+            "search_depth": "basic",
+            "max_results": max_results,
+            "include_answer": False,
+            "include_raw_content": False,
+            "days": days,
+        }
+        if topic is not None:
+            payload["topic"] = topic
+        try:
+            resp = _post_with_retry(
+                "https://api.tavily.com/search",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Tavily-Access-Mode": "keyless",
+                },
+                json=payload,
+                timeout=30,
+            )
+            if resp.status_code != 200:
+                return SearchResponse(
+                    query=query,
+                    results=[],
+                    provider=self.name,
+                    success=False,
+                    error_message=f"Tavily keyless HTTP {resp.status_code}: {resp.text[:200]}",
+                )
+            response = resp.json()
+        except Exception as e:
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=f"Tavily keyless 请求失败: {e}",
+            )
+        results = []
+        for item in response.get('results', []):
+            results.append(SearchResult(
+                title=item.get('title', ''),
+                snippet=item.get('content', '')[:500],
+                url=item.get('url', ''),
+                source=self._extract_domain(item.get('url', '')),
+                published_date=item.get('published_date') or item.get('publishedDate'),
+            ))
+        logger.info(f"[Tavily keyless] 搜索完成，query='{query}', 返回 {len(results)} 条结果")
+        return SearchResponse(query=query, results=results, provider=self.name, success=True)
 
     def search(
         self,
@@ -2471,6 +2541,9 @@ class SearchService:
         if tavily_keys:
             self._providers.append(TavilySearchProvider(tavily_keys))
             logger.info(f"已配置 Tavily 搜索，共 {len(tavily_keys)} 个 API Key")
+        elif os.getenv('TAVILY_KEYLESS', '1') == '1':
+            self._providers.append(TavilySearchProvider([]))
+            logger.info("未配置 Tavily API Key，启用官方免 key 模式试跑（TAVILY_KEYLESS=0 可关）")
 
         # 3. Brave Search（隐私优先，全球覆盖）
         if brave_keys:
@@ -3879,6 +3952,15 @@ class SearchService:
                 success=False,
                 error_message="未配置搜索能力或题材为空",
             )
+
+        _dims_env = os.getenv('NEWS_DIMENSIONS', '').strip()
+        if not _dims_env and not os.getenv('TAVILY_API_KEYS'):
+            # 免 key 试跑默认只跑新闻+风险两维度，省限流额度
+            _dims_env = 'latest_news,risk_check'
+        if _dims_env:
+            _allowed = {d.strip() for d in _dims_env.split(',') if d.strip()}
+            search_dimensions = [d for d in search_dimensions if d['name'] in _allowed]
+            logger.info(f"NEWS_DIMENSIONS 限定维度: {sorted(_allowed)}，实际 {len(search_dimensions)} 个")
 
         search_days = self._effective_news_window_days()
         provider_max_results = self._provider_request_size(max_results)
